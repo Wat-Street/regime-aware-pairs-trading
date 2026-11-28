@@ -45,7 +45,9 @@ def trading_metrics(
 ) -> Dict[str, float]:
     ret = ret.fillna(0.0)
     equity = (1 + ret).cumprod()
-    dd = equity / equity.cummax() - 1
+    # include the starting equity (1.0) so a loss on day one counts as drawdown
+    curve = np.concatenate([[1.0], equity.to_numpy()])
+    dd = pd.Series(curve / np.maximum.accumulate(curve) - 1)
     vol = ret.std()
     years = max(len(ret) / TRADING_DAYS, 1e-9)
     n = len(trades)

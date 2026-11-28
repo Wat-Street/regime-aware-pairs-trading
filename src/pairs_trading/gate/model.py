@@ -62,8 +62,12 @@ class RegimeGate:
         n_features: int,
         feature_names: Sequence[str],
         config: GateConfig = GateConfig(),
+        label_horizon: Optional[int] = None,
     ) -> None:
         self.name = name
+        # H the labels were built with: p = P(target before stop within H days).
+        # Saved in the checkpoint so consumers can't silently ask for another H.
+        self.label_horizon = label_horizon
         self.spec = get_spec(name)
         self.config = config
         self.n_features = n_features
@@ -211,6 +215,7 @@ class RegimeGate:
                 "n_features": self.n_features,
                 "feature_names": self.feature_names,
                 "config": self.config.to_dict(),
+                "label_horizon": self.label_horizon,
                 "state_dict": self.net.state_dict(),
                 "scaler": None
                 if self.scaler is None
@@ -228,6 +233,7 @@ class RegimeGate:
             blob["n_features"],
             blob["feature_names"],
             GateConfig(**blob["config"]),
+            label_horizon=blob.get("label_horizon"),
         )
         gate.net.load_state_dict(blob["state_dict"])
         if blob["scaler"] is not None:

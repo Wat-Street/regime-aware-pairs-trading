@@ -32,7 +32,7 @@ drop `<SYMBOL>.csv` files (date index + `close` column) in `data/prices/` and us
 | **Network** | any `nn.Module` mapping `(B, L, F) -> logits (B,)`. Sigmoid is applied once, by `RegimeGate`. |
 | **Label** | `generate_regime_labels(..., stop_rule="first_touch")` with the shared `TradeRules`. |
 | **Entry** | flat and \|z_t\| ≥ `entry_z` and `p_t ≥ threshold`; side = −sign(z_t). |
-| **Exit** | first of: z back through ±`target_z` · \|z\| ≥ `stop_z` · `horizon` days held. |
+| **Exit** | first of: \|z\| ≥ `stop_z` · z back through ±`target_z` · `horizon` days held. If stop and target are both hit on the same day it counts as a **stop**, in the labels and the backtest alike. |
 
 `TradeRules` is used by both the label generator and the backtest, so a perfect gate
 (the `oracle` row) only ever exits at target. A test enforces this.
@@ -46,7 +46,8 @@ ds   = build_pair_dataset(pair, data_a, data_b, rules=TradeRules(), formation_en
 cfg  = GateConfig(input_length=60)
 tf   = RegimeGate.frame_transform("wtransformer", cfg)   # None for most models
 w    = make_windows(ds, cfg.input_length, tf, select="labeled")
-gate = RegimeGate("wtransformer", w.x.shape[-1], w.feature_names, cfg)
+gate = RegimeGate("wtransformer", w.x.shape[-1], w.feature_names, cfg,
+                  label_horizon=8)   # H the labels were built with; saved in the checkpoint
 gate.fit(train_windows, val_windows)
 p    = gate.predict_proba(test_windows)
 gate.save("gate.pt"); gate = RegimeGate.load("gate.pt")
@@ -61,6 +62,8 @@ gate.save("gate.pt"); gate = RegimeGate.load("gate.pt")
 ```python
 est = GateReversionEstimator(RegimeGate.load("results/<run>/models/tft_seed0.pt"))
 p_t = est.probability(ds.features.loc[:today], horizon=cfg.reversion_horizon)
+# raises if cfg.reversion_horizon != the gate's training horizon (rules.horizon):
+# an 8-day probability is not a 5-day probability
 decision = should_exit(position, spread_window, p_t, signal_cfg)
 est.allow_entry(ds.features.loc[:today])   # entry gate
 ```
@@ -90,10 +93,17 @@ in the shared code so every model gets it, or the comparison stops being fair.
 - Hedge ratio, intercept and ARMA/GARCH parameters are estimated on `<= formation_end`
   and frozen. (`compute_spread` / `fit_arma_garch` on the full sample leak the future;
   the existing notebooks and demo scripts still do this, so their Sharpes run high.)
-- Expanding-window walk-forward over the post-formation period, `n_folds` test blocks.
-- Train and validation decisions are purged `horizon` days before the next block, since
-  a label at t looks at t+1..t+H.
-- Every model is scored on exactly the same OOS decisions as `ungated` (tested).
+- Formation-period decisions are never used for training, validation or testing: their
+  features come from the in-sample fit, so validating on them would be biased.
+- After formation: an initial training block (`initial_train_fraction` of the period),
+  then `n_folds` test blocks with an expanding train window.
+- Purging is per pair: a decision at t is used for training only if its label's last
+  observation (t+H in **that pair's own** series, `WindowSet.label_ends`) is before the
+  validation block, and for validation only if it's before the test block. Counting H
+  days on a shared calendar would let a pair with missing days leak.
+- Which folds are evaluated is decided once (folds with < `min_train_signals` are dropped
+  for every strategy), so all models, `ungated` and `oracle` cover the same test periods
+  and decisions (tested). Each test block is backtested on its own.
 
 ## Known limitations
 

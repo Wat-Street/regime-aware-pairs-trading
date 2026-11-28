@@ -39,5 +39,6 @@ d_model = 8
 num_heads = 2
 
 [walk_forward]
+initial_train_fraction = 0.3
 n_folds = 3
 min_train_signals = 50

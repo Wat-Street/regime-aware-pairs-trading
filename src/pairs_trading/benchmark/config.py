@@ -36,9 +36,13 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class WalkForwardConfig:
-    n_folds: int = 4  # OOS period split into n_folds expanding-window test blocks
-    val_fraction: float = 0.15  # tail of each training block used for early stopping
-    min_train_signals: int = 200
+    n_folds: int = 4  # post-formation test period split into n_folds blocks
+    val_fraction: float = 0.15  # tail of each fold's train pool used for early stopping
+    # Share of the post-formation period reserved as the first training block
+    # (never tested on). Train/val never use formation-period decisions, whose
+    # features come from the in-sample hedge-ratio / GARCH fit.
+    initial_train_fraction: float = 0.3
+    min_train_signals: int = 200  # folds below this (any model) are skipped for all
 
 
 @dataclass(frozen=True)

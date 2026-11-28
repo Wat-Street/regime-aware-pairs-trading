@@ -13,7 +13,7 @@ source = "yfinance"            # "yfinance" (cached to data/cache/) | "csv" | "s
 pairs_file = "data/pairs.json" # or set: pairs = [["KO", "PEP"], ["MA", "V"]]
 start = "2015-01-01"
 end = "2024-12-31"
-formation_end = "2017-12-31"   # hedge ratio + ARMA/GARCH estimated on <= this date only
+formation_end = "2017-12-31"   # hedge ratio + ARMA/GARCH fit on <= this date only; never trained/tested on
 # max_coint_pvalue = 0.10      # uncomment to drop pairs not cointegrated in formation
 
 # One rule for labels AND backtest
@@ -53,6 +53,7 @@ num_heads = 4
 num_encoder_layers = 1
 
 [walk_forward]
+initial_train_fraction = 0.3  # first post-formation block: train only, never tested
 n_folds = 4
 val_fraction = 0.15
 min_train_signals = 200

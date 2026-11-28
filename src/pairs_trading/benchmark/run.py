@@ -71,6 +71,18 @@ def _pool(
     )
 
 
+def _check_same_decisions(name: str, ws: WindowSet, ref: WindowSet) -> None:
+    """A model's feature transform must not add/drop decisions vs the reference set."""
+    if not (
+        np.array_equal(ws.dates, ref.dates)
+        and np.array_equal(ws.pair_ids, ref.pair_ids)
+    ):
+        raise RuntimeError(
+            f"{name}: its feature transform changed the decision set; every model must "
+            "be scored on the same (pair, date) decisions"
+        )
+
+
 def _to_series_by_pair(df: pd.DataFrame, col: str) -> Dict[str, pd.Series]:
     return {
         pid: g.set_index("date")[col].astype(float) for pid, g in df.groupby("pair_id")
@@ -99,13 +111,35 @@ def run_benchmark(
         calendar,
         pd.Timestamp(cfg.data.formation_end),
         n_folds=cfg.walk_forward.n_folds,
-        horizon=rules.horizon,
         val_fraction=cfg.walk_forward.val_fraction,
+        initial_train_fraction=cfg.walk_forward.initial_train_fraction,
     )
-    oos_start, oos_end = folds[0].test_start, folds[-1].test_end
 
     # Reference windows (no transform) define the decision set shared by everyone.
+    ref_labeled = _pool(datasets, L, None, "labeled")
     ref_signal = _pool(datasets, L, None, "signal")
+
+    # Decide ONCE which folds are evaluated, so every model and both reference
+    # strategies are scored on exactly the same test periods.
+    active = []
+    for fold in folds:
+        tr, va, _ = fold_masks(ref_labeled.dates, ref_labeled.label_ends, fold)
+        if tr.sum() < cfg.walk_forward.min_train_signals or va.sum() == 0:
+            log.warning(
+                "fold %d skipped for ALL strategies: %d train / %d val signals "
+                "(min_train_signals=%d)",
+                fold.k,
+                tr.sum(),
+                va.sum(),
+                cfg.walk_forward.min_train_signals,
+            )
+            continue
+        active.append(fold)
+    if not active:
+        raise RuntimeError(
+            "no fold has enough training signals; lower walk_forward.min_train_signals, "
+            "add pairs, or extend the date range"
+        )
 
     pred_rows: List[pd.DataFrame] = []
     fit_info: List[dict] = []
@@ -114,21 +148,20 @@ def run_benchmark(
         tf = RegimeGate.frame_transform(name, cfg.gate)
         labeled = _pool(datasets, L, tf, "labeled")
         signal = _pool(datasets, L, tf, "signal")
+        _check_same_decisions(name, labeled, ref_labeled)
+        _check_same_decisions(name, signal, ref_signal)
         for seed in cfg.seeds:
             gcfg = GateConfig(**{**cfg.gate.to_dict(), "seed": seed})
-            for fold in folds:
-                tr, va, _ = fold_masks(labeled.dates, fold, rules.horizon, calendar)
-                _, _, te = fold_masks(signal.dates, fold, rules.horizon, calendar)
-                if tr.sum() < cfg.walk_forward.min_train_signals:
-                    log.warning(
-                        "%s fold %d: only %d train signals, skipped",
-                        name,
-                        fold.k,
-                        tr.sum(),
-                    )
-                    continue
+            gate = None
+            for fold in active:
+                tr, va, _ = fold_masks(labeled.dates, labeled.label_ends, fold)
+                _, _, te = fold_masks(signal.dates, signal.label_ends, fold)
                 gate = RegimeGate(
-                    name, labeled.x.shape[-1], labeled.feature_names, gcfg
+                    name,
+                    labeled.x.shape[-1],
+                    labeled.feature_names,
+                    gcfg,
+                    label_horizon=rules.horizon,
                 )
                 hist = gate.fit(labeled.subset(tr), labeled.subset(va))
                 test = signal.subset(te)
@@ -170,27 +203,35 @@ def run_benchmark(
                     te.sum(),
                     hist.seconds,
                 )
+            # `active` is non-empty, so this is the gate fitted on the last fold
+            # of THIS model/seed, never a leftover from another loop.
+            assert gate is not None and gate.name == name
             gate.save(out_dir / "models" / f"{name}_seed{seed}.pt")
 
-    # Reference strategies on the same decision set
-    oos_mask = (pd.DatetimeIndex(ref_signal.dates) >= oos_start) & (
-        pd.DatetimeIndex(ref_signal.dates) <= oos_end
-    )
-    ref = ref_signal.subset(np.asarray(oos_mask))
-    base = pd.DataFrame(
-        {
-            "seed": 0,
-            "fold": -1,
-            "pair_id": ref.pair_ids,
-            "date": pd.DatetimeIndex(ref.dates),
-            "label": ref.labels,
-        }
-    )
+    # Reference strategies: same decisions, same active folds.
+    ref_parts = []
+    for fold in active:
+        _, _, te = fold_masks(ref_signal.dates, ref_signal.label_ends, fold)
+        ref = ref_signal.subset(te)
+        ref_parts.append(
+            pd.DataFrame(
+                {
+                    "seed": 0,
+                    "fold": fold.k,
+                    "pair_id": ref.pair_ids,
+                    "date": pd.DatetimeIndex(ref.dates),
+                    "label": ref.labels,
+                }
+            )
+        )
+    base = pd.concat(ref_parts, ignore_index=True)
     pred_rows.append(base.assign(strategy="ungated", p=1.0))
-    pred_rows.append(base.assign(strategy="oracle", p=(ref.labels == 1).astype(float)))
+    pred_rows.append(
+        base.assign(strategy="oracle", p=(base["label"] == 1).astype(float))
+    )
     preds = pd.concat(pred_rows, ignore_index=True)
 
-    # Score every (strategy, seed)
+    # Score every (strategy, seed) over the same active fold blocks
     rows = []
     cap = cfg.backtest.capital_per_pair
     equity_curves = {}
@@ -199,14 +240,24 @@ def run_benchmark(
         cls = classification_metrics(
             lab["label"].to_numpy(), lab["p"].to_numpy(), cfg.gate.threshold
         )
-        ret, trades = backtest_portfolio(
-            datasets,
-            _to_series_by_pair(g, "p"),
-            oos_start,
-            oos_end,
-            rules,
-            cfg.backtest,
-            cfg.gate.threshold,
+        probs = _to_series_by_pair(g, "p")
+        rets, trade_parts = [], []
+        for fold in active:  # each test block is backtested on its own
+            r, t = backtest_portfolio(
+                datasets,
+                probs,
+                fold.test_start,
+                fold.test_end,
+                rules,
+                cfg.backtest,
+                cfg.gate.threshold,
+            )
+            rets.append(r)
+            if len(t):
+                trade_parts.append(t.assign(fold=fold.k))
+        ret = pd.concat(rets)
+        trades = (
+            pd.concat(trade_parts, ignore_index=True) if trade_parts else pd.DataFrame()
         )
         trd = trading_metrics(ret, trades, cap)
         rows.append({"strategy": strategy, "seed": seed, **cls, **trd})
@@ -232,7 +283,7 @@ def run_benchmark(
     _plot(equity_curves, out_dir)
     if config_path is not None:
         shutil.copy(config_path, out_dir / "config.toml")
-    _write_report(cfg, summary, datasets, folds, out_dir, time.time() - t_start)
+    _write_report(cfg, summary, datasets, folds, active, out_dir, time.time() - t_start)
     log.info("done in %.0fs -> %s", time.time() - t_start, out_dir)
     return BenchmarkResult(out_dir, summary, per_seed, preds)
 
@@ -310,7 +361,9 @@ def _fmt(v: float, kind: str) -> str:
     return f"{v:.3f}" if kind == "3" else f"{v:.2f}"
 
 
-def _write_report(cfg, summary, datasets, folds, out_dir: Path, seconds: float) -> None:
+def _write_report(
+    cfg, summary, datasets, folds, active, out_dir: Path, seconds: float
+) -> None:
     cols = [
         ("auc", "AUC", "3"),
         ("brier", "Brier", "3"),
@@ -332,9 +385,12 @@ def _write_report(cfg, summary, datasets, folds, out_dir: Path, seconds: float) 
         for s in summary.index
     ]
     r = cfg.rules
+    active_k = {f.k for f in active}
     fold_lines = "\n".join(
-        f"| {f.k} | ≤ {f.train_end.date()} | {f.val_start.date()} → {f.train_end.date()} | "
-        f"{f.test_start.date()} → {f.test_end.date()} |"
+        f"| {f.k} | {f.train_start.date()} → {f.val_start.date()} | "
+        f"{f.val_start.date()} → {f.test_start.date()} | "
+        f"{f.test_start.date()} → {f.test_end.date()} | "
+        f"{'yes' if f.k in active_k else 'skipped (too few train signals)'} |"
         for f in folds
     )
     text = f"""# Regime-gate benchmark — {cfg.name}
@@ -371,11 +427,15 @@ additionally decomposes each feature into causal Haar MODWT bands.
 class-balanced BCE.
 
 **Leakage controls:** hedge ratio, intercept and ARMA/GARCH params fit on data ≤ {cfg.data.formation_end}
-only, then frozen. Walk-forward with expanding train window; train/val decisions are purged
-{r.horizon} days before the next block.
+only, then frozen; formation-period decisions are never used for training, validation or
+testing. Walk-forward with an expanding train window starting after formation. A decision
+is used for train (val) only if its label's last observation, t+{r.horizon} in that pair's own
+series, falls before the val (test) block. Every strategy, including ungated and oracle, is
+scored on the same evaluated folds; each test block is backtested separately (open trades
+are closed at the block end).
 
-| Fold | Train | Val | Test |
-|---|---|---|---|
+| Fold | Train (decision dates) | Val | Test | Evaluated |
+|---|---|---|---|---|
 {fold_lines}
 
 ## Files

@@ -40,6 +40,17 @@ from pairs_trading.gate.config import TradeRules
 
 FrameTransform = Callable[[pd.DataFrame], pd.DataFrame]
 
+NO_LABEL_END = np.datetime64("2262-01-01", "ns")  # "outcome not known yet"
+
+
+def label_end_dates(z: pd.Series, horizon: int) -> pd.Series:
+    """For each date t of the (non-NaN) z series, the date of observation t+H."""
+    zi = z.dropna().index
+    ends = np.full(len(zi), NO_LABEL_END, dtype="datetime64[ns]")
+    if len(zi) > horizon:
+        ends[: len(zi) - horizon] = zi.to_numpy()[horizon:]
+    return pd.Series(ends, index=zi, name="label_end")
+
 
 @dataclass
 class PairDataset:
@@ -48,6 +59,11 @@ class PairDataset:
     pair_id: str
     features: pd.DataFrame  # canonical features, index = dates (warm-up rows dropped)
     labels: pd.Series  # int8 {-1 no signal, 0 bad, 1 good}, same index as features
+    # Date of the LAST observation the label at t looks at (t+H in this pair's own
+    # series). Splits purge on this, not on a shared calendar, so gaps in one pair's
+    # data can't let a training label reach into a later block. NO_LABEL_END when
+    # the outcome is still unknown (last H rows).
+    label_end: pd.Series
     z: pd.Series  # rolling z used for entry/exit, full index
     spread: pd.Series  # frozen-beta spread, full index
     price_a: pd.Series
@@ -76,6 +92,9 @@ class WindowSet:
     dates: np.ndarray  # datetime64 (N,)
     pair_ids: np.ndarray  # object (N,)
     feature_names: tuple
+    label_ends: (
+        np.ndarray
+    )  # datetime64 (N,) date of t+H for that pair (see PairDataset)
 
     def __len__(self) -> int:
         return int(self.x.shape[0])
@@ -87,6 +106,7 @@ class WindowSet:
             self.dates[mask],
             self.pair_ids[mask],
             self.feature_names,
+            self.label_ends[mask],
         )
 
     @staticmethod
@@ -103,6 +123,7 @@ class WindowSet:
             np.concatenate([s.dates for s in sets]),
             np.concatenate([s.pair_ids for s in sets]),
             names,
+            np.concatenate([s.label_ends for s in sets]),
         )
         order = np.lexsort((out.pair_ids.astype(str), out.dates))
         return out.subset(order)
@@ -203,11 +224,17 @@ def build_pair_dataset(
         stop_rule="first_touch",
     )
     labels = labels.reindex(feats.index).fillna(-1).astype(np.int8)
+    label_end = (
+        label_end_dates(z, rules.horizon)
+        .reindex(feats.index)
+        .fillna(pd.Timestamp(NO_LABEL_END))
+    )
 
     return PairDataset(
         pair_id=pair.pair_id,
         features=feats,
         labels=labels,
+        label_end=label_end,
         z=z,
         spread=spread,
         price_a=prices["a"],
@@ -271,4 +298,7 @@ def make_windows(
         dates=dates,
         pair_ids=np.full(len(ends), ds.pair_id, dtype=object),
         feature_names=tuple(frame.columns),
+        label_ends=ds.label_end.reindex(frame.index).to_numpy(dtype="datetime64[ns]")[
+            ends
+        ],
     )

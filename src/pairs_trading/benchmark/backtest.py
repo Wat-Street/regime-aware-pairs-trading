@@ -1,7 +1,10 @@
 """Event backtest that executes EXACTLY the rule the labels encode (``TradeRules``).
 
+Exit priority on any day: stop, then target, then time; identical to
+``generate_regime_labels(stop_rule="first_touch")``.
+
 Per pair, at each close t:
-  in a trade : mark to market, then exit at first of target / stop / H days held
+  in a trade : mark to market, then exit on stop, else target, else H days held
   flat       : enter if |z_t| >= entry_z AND gate p_t >= threshold
                side = -sign(z_t); units = capital / (P_a + |beta| P_b)
 PnL of one spread unit is dSpread = dP_a - beta dP_b (beta frozen from formation).
@@ -91,13 +94,17 @@ def backtest_pair(
         if side != 0:
             held += 1
             pnl[i] += side * units * (sv[i] - sv[i - 1])
+            # Same exit rule as the labels (data.labels._first_touch_label): the
+            # target only counts if hit strictly before the stop, so a day that
+            # satisfies both (z jumps through the mean past -/+stop_z) is a STOP.
+            hit_stop = abs(zv[i]) >= rules.stop_z
             hit_target = (
                 zv[i] >= -rules.target_z if side > 0 else zv[i] <= rules.target_z
             )
-            if hit_target:
-                close(i, "target")
-            elif abs(zv[i]) >= rules.stop_z:
+            if hit_stop:
                 close(i, "stop")
+            elif hit_target:
+                close(i, "target")
             elif held >= rules.horizon:
                 close(i, "time")
             elif i == len(z) - 1:
