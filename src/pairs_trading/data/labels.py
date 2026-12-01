@@ -126,8 +126,17 @@ def generate_regime_labels(
     reversion_target: float = DEFAULT_REVERSION_TARGET,
     stop_loss: float = DEFAULT_STOP_LOSS,
     fill_no_entry: bool = False,
+    stop_rule: str = "any",
 ) -> pd.Series:
     """Binary regime labels aligned to the spread index.
+
+    ``stop_rule`` decides how the stop-loss is applied:
+      "any"          (default, unchanged behaviour) label 0 if |z| touches
+                     stop_loss anywhere in the forward window, even if the
+                     trade had already reverted earlier in the window.
+      "first_touch"  whichever of reversion_target / stop_loss is hit FIRST
+                     decides the label, matching how a live trade exits.
+                     Used by the benchmark pipeline (pairs_trading.benchmark).
 
     For each timestep t:
       1. |z_t| >= entry_threshold? If not → -1 (no trade signal; excluded
@@ -149,6 +158,8 @@ def generate_regime_labels(
         raise ValueError("entry_threshold must be positive")
     if stop_loss <= entry_threshold:
         raise ValueError("stop_loss must be greater than entry_threshold")
+    if stop_rule not in ("any", "first_touch"):
+        raise ValueError("stop_rule must be 'any' or 'first_touch'")
 
     z = spread_data.z_score.dropna().astype(float)
     values = z.to_numpy()
@@ -164,6 +175,10 @@ def generate_regime_labels(
 
         forward = values[t + 1 : t + 1 + forward_window]
 
+        if stop_rule == "first_touch":
+            labels[t] = _first_touch_label(z_t, forward, reversion_target, stop_loss)
+            continue
+
         # Step 2: stop loss check
         if np.any(np.abs(forward) >= stop_loss):
             labels[t] = 0
@@ -176,6 +191,19 @@ def generate_regime_labels(
             labels[t] = 1 if np.any(forward >= -reversion_target) else 0
 
     return pd.Series(labels, index=z.index, name="regime_label", dtype=np.int8)
+
+
+def _first_touch_label(
+    z_t: float, forward: np.ndarray, reversion_target: float, stop_loss: float
+) -> int:
+    """1 if the reversion target is reached strictly before the stop, else 0."""
+    hit_target = (
+        forward <= reversion_target if z_t > 0 else forward >= -reversion_target
+    )
+    hit_stop = np.abs(forward) >= stop_loss
+    t_target = int(np.argmax(hit_target)) if hit_target.any() else len(forward)
+    t_stop = int(np.argmax(hit_stop)) if hit_stop.any() else len(forward)
+    return 1 if t_target < t_stop else 0
 
 
 def generate_simple_reversion_labels(
